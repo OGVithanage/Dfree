@@ -157,7 +157,7 @@ struct ContentView: View {
 
     private var emptyStateView: some View {
         VStack(spacing: 12) {
-            Image(systemName: "globe.badge.plus")
+            Image(systemName: "network.slash")
                 .font(.system(size: 44))
                 .foregroundColor(.secondary.opacity(0.5))
             Text("No sites blocked yet")
@@ -330,20 +330,30 @@ struct ContentView: View {
         statusMessage = "Writing to /etc/hosts…"
 
         let domains = buildAllDomains()
-        let script = hostsWriteScript(with: domains)
 
-        executeWithAdmin(script) { [self] success, errorMsg in
-            Task { @MainActor in
+        Task {
+            let (success, errorMsg) = await runHostsScript(with: domains, remove: false)
+            await MainActor.run {
                 isProcessing = false
                 if success {
                     isBlockingActive = true
                     statusMessage = "✓ Blocking active — \(blockedSites.count) site\(blockedSites.count == 1 ? "" : "s") blocked"
-                } else if let msg = errorMsg, msg.contains("Authorization") || msg.contains("cancel") || msg.contains("canceled") {
+                } else if let msg = errorMsg,
+                          msg.lowercased().contains("cancel") || msg.contains("-128") {
                     statusMessage = "✗ Canceled"
                 } else {
                     statusMessage = "✗ Failed"
-                    showAlert(title: "Permission Required",
-                              message: "Dfree needs admin access to modify /etc/hosts.\n\nEnter your Mac password when prompted.")
+                    if isRunningInXcode() {
+                        showAlert(title: "Admin Access Required",
+                                  message: "Dfree needs admin access to modify /etc/hosts.\n\n"
+                                    + "Since you're running from Xcode, try building the app and running it directly from Finder instead.\n\n"
+                                    + "Error: \(errorMsg ?? "unknown")")
+                    } else {
+                        showAlert(title: "Permission Required",
+                                  message: "Dfree needs admin access to modify /etc/hosts.\n\n"
+                                    + "Enter your Mac password when prompted.\n\n"
+                                    + "Error: \(errorMsg ?? "unknown")")
+                    }
                 }
             }
         }
@@ -353,9 +363,9 @@ struct ContentView: View {
         isProcessing = true
         statusMessage = "Removing Dfree entries…"
 
-        let script = hostsRemoveScript()
-        executeWithAdmin(script) { [self] success, errorMsg in
-            Task { @MainActor in
+        Task {
+            let (success, errorMsg) = await runHostsScript(with: [], remove: true)
+            await MainActor.run {
                 isProcessing = false
                 if success {
                     isBlockingActive = false
@@ -363,25 +373,80 @@ struct ContentView: View {
                 } else {
                     statusMessage = "✗ Failed"
                     showAlert(title: "Error",
-                              message: "Could not remove hosts entries.\n\(errorMsg ?? "")")
+                              message: "Could not remove hosts entries.\n\(errorMsg ?? "unknown error")")
                 }
             }
         }
     }
 
-    // MARK: - AppleScript Helpers
+    // MARK: - Shell Script Execution
 
-    /// Build shell script that writes blocked domains into /etc/hosts
-    private func hostsWriteScript(with domains: [String]) -> String {
-        let entries = domains.map { "127.0.0.1\\t\($0)" }.joined(separator: "\\n")
-        let start = markerStart
-        let end = markerEnd
+    /// Runs a shell script with admin privileges using Process + osascript.
+    /// This is more reliable than NSAppleScript for triggering the macOS auth dialog.
+    private func runHostsScript(with domains: [String], remove: Bool) async -> (Bool, String?) {
+        // Write the shell script to a temp file to avoid quoting issues
+        let shellScript: String
+        if remove {
+            shellScript = makeRemoveScript()
+        } else {
+            shellScript = makeWriteScript(with: domains)
+        }
 
-        // Single shell command that does the full job atomically
+        let tempURL = URL(fileURLWithPath: "/tmp/dfree_hosts_\(UUID().uuidString).sh")
+        do {
+            try shellScript.write(to: tempURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                                   ofItemAtPath: tempURL.path)
+        } catch {
+            return (false, "Failed to write temp script: \(error.localizedDescription)")
+        }
+
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        return await withCheckedContinuation { continuation in
+            let appleScriptSrc = """
+            do shell script "bash '\(tempURL.path)'" with administrator privileges
+            """
+
+            let process = Process()
+            process.launchPath = "/usr/bin/osascript"
+            process.arguments = ["-e", appleScriptSrc]
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            process.terminationHandler = { proc in
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let output = String(data: outData, encoding: .utf8) ?? ""
+                let errorOutput = String(data: errData, encoding: .utf8) ?? ""
+
+                if proc.terminationStatus == 0 {
+                    continuation.resume(returning: (true, output.trimmingCharacters(in: .whitespacesAndNewlines)))
+                } else {
+                    let msg = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    continuation.resume(returning: (false, msg.isEmpty ? "Exit code \(proc.terminationStatus)" : msg))
+                }
+            }
+
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(returning: (false, error.localizedDescription))
+            }
+        }
+    }
+
+    /// Build a shell script that writes blocked domains into /etc/hosts
+    private func makeWriteScript(with domains: [String]) -> String {
+        let entries = domains.map { "127.0.0.1\t\($0)" }.joined(separator: "\n")
         return """
+        #!/bin/bash
         HOSTS="/etc/hosts"
-        START="\(start)"
-        END="\(end)"
+        START="\(markerStart)"
+        END="\(markerEnd)"
         TEMP=$(mktemp)
         in_block=0
         while IFS= read -r line; do
@@ -393,23 +458,24 @@ struct ContentView: View {
         done < "$HOSTS"
         echo "" >> "$TEMP"
         echo "$START" >> "$TEMP"
-        echo -e "\(entries)" >> "$TEMP"
+        echo '\(entries)' >> "$TEMP"
         echo "$END" >> "$TEMP"
         echo "" >> "$TEMP"
         cat "$TEMP" > "$HOSTS"
         rm "$TEMP"
-        dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null; echo "OK"
+        dscacheutil -flushcache 2>/dev/null
+        killall -HUP mDNSResponder 2>/dev/null
+        echo "OK"
         """
     }
 
-    /// Build shell script that removes all Dfree entries from /etc/hosts
-    private func hostsRemoveScript() -> String {
-        let start = markerStart
-        let end = markerEnd
+    /// Build a shell script that removes all Dfree entries from /etc/hosts
+    private func makeRemoveScript() -> String {
         return """
+        #!/bin/bash
         HOSTS="/etc/hosts"
-        START="\(start)"
-        END="\(end)"
+        START="\(markerStart)"
+        END="\(markerEnd)"
         TEMP=$(mktemp)
         in_block=0
         while IFS= read -r line; do
@@ -421,33 +487,10 @@ struct ContentView: View {
         done < "$HOSTS"
         cat "$TEMP" > "$HOSTS"
         rm "$TEMP"
-        dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null; echo "OK"
+        dscacheutil -flushcache 2>/dev/null
+        killall -HUP mDNSResponder 2>/dev/null
+        echo "OK"
         """
-    }
-
-    /// Execute a shell command with admin privileges via AppleScript
-    private func executeWithAdmin(_ shellCommand: String, completion: @escaping (Bool, String?) -> Void) {
-        // Wrap in an AppleScript `do shell script ... with administrator privileges`
-        let appleScriptSource = """
-        do shell script "\(shellCommand)" with administrator privileges
-        """
-
-        guard let script = NSAppleScript(source: appleScriptSource) else {
-            completion(false, "Failed to create AppleScript")
-            return
-        }
-
-        var error: NSDictionary?
-        let result = script.executeAndReturnError(&error)
-
-        if let error = error {
-            let msg = error[NSAppleScript.errorMessage] as? String
-                ?? error[NSAppleScript.errorNumber] as? String
-                ?? "Unknown error"
-            completion(false, msg)
-        } else {
-            completion(true, result.stringValue)
-        }
     }
 
     /// Build list of all unique domains (with and without www)
@@ -465,6 +508,13 @@ struct ContentView: View {
         alertTitle = title
         alertMessage = message
         showAlert = true
+    }
+
+    /// Check if running from Xcode debugger
+    private func isRunningInXcode() -> Bool {
+        ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]?.contains("Xcode") == true
+            || ProcessInfo.processInfo.environment["__XCODE_BUILT_PRODUCTS_DIR_PATHS"] != nil
+            || CommandLine.arguments.contains("-NSDocumentRevisionsDebugMode")
     }
 
     // MARK: - Persistence & Status
@@ -485,14 +535,22 @@ struct ContentView: View {
 
     /// Check if our marker is in /etc/hosts to determine blocking state
     private func checkHostsStatus() {
-        let cmd = "grep -q '\(markerStart)' /etc/hosts && echo active || echo inactive"
-        guard let script = NSAppleScript(source: "do shell script \"\(cmd)\"") else { return }
+        let process = Process()
+        process.launchPath = "/usr/bin/grep"
+        process.arguments = ["-q", markerStart, "/etc/hosts"]
 
-        var error: NSDictionary?
-        let result = script.executeAndReturnError(&error)
-        if result.stringValue == "active" {
-            isBlockingActive = true
-            statusMessage = "✓ Blocking active — \(blockedSites.count) site\(blockedSites.count == 1 ? "" : "s") blocked"
+        let errPipe = Pipe()
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 {
+                isBlockingActive = true
+                statusMessage = "✓ Blocking active — \(blockedSites.count) site\(blockedSites.count == 1 ? "" : "s") blocked"
+            }
+        } catch {
+            // Can't read hosts — just leave as inactive
         }
     }
 }
